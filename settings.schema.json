@@ -1,0 +1,33 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "station_ip": {
+      "type": "string",
+      "title": "Weather station IP",
+      "description": "LAN IP of your Raspberry Pi weather station, e.g. 192.168.1.50 (any address on your home network)",
+      "pattern": "^(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(\\.(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){3}$",
+      "default": "192.168.1.50"
+    },
+    "station_port": {
+      "type": "integer",
+      "title": "Port",
+      "description": "Port the weather read service listens on",
+      "default": 8080,
+      "minimum": 1,
+      "maximum": 65535
+    },
+    "station_token": {
+      "type": "string",
+      "title": "Access token (optional)",
+      "description": "Only if the station requires an X-Station-Token header"
+    },
+    "unit_temp": {
+      "type": "string",
+      "title": "Temperature unit",
+      "enum": ["C", "F"],
+      "default": "C"
+    }
+  },
+  "required": ["station_ip"]
+}

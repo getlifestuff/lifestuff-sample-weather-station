@@ -1,0 +1,660 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Pi Weather</title>
+<style>
+  /* Colours are ALL driven by CSS custom properties seeded from LifeStuff.theme
+     (see applyTheme). The fallbacks below are the light-mode palette so the widget
+     still renders if the theme bridge is ever unavailable. Dark mode is not a
+     separate stylesheet — applyTheme just swaps these values and sets
+     data-mode="dark" for the few spots that want a mode-specific tweak.
+
+     --accent is wired to theme.accents.teal in applyTheme so it flips with
+     light/dark automatically and is never hardcoded. */
+  :root {
+    --font-family: 'Inter', sans-serif;
+    --surface-base: #F7F5F2;
+    --surface-raised: #FFFFFF;
+    --surface-overlay: #F0EDE9;
+    --border-subtle: #E8E4DE;
+    --text-primary: #0F0E0C;
+    --text-secondary: #6B6760;
+    --text-tertiary: #9E9993;
+    --status-error: #C13535;
+    --status-warning: #C98A2B;
+    /* --accent defaults to a teal-family value matching LifeStuff's light palette.
+       applyTheme() overwrites this from theme.accents.teal every time the theme fires. */
+    --accent: #2C9B8F;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  /* IMPORTANT WebView quirk: this widget is loaded via loadDataWithBaseURL, where a
+     percentage / vh HEIGHT does NOT resolve against the viewport — `height:100%` and
+     `100vh` collapse the body to content height (~20px), and `@media (max-height:…)`
+     reports a broken tiny value (so it can't be used for size adaptation). Therefore
+     the body is sized with position:fixed + inset:0 (which DOES fill the tile), the
+     size logic is driven from window.innerWidth/innerHeight in JS (fitChips), and the
+     <html> background is painted with the theme surface too so no default-white ever
+     shows through. vmin/vw for FONT sizing works fine here and is kept. */
+  /* NOTE: the height:100% here is NOT layout-load-bearing (that would collapse, per
+     the note above) — <html>'s % height resolves against the viewport at the top of
+     the chain, and it exists ONLY so the surface background paints the full tile as a
+     backstop behind the fixed body. Don't "simplify" it away. */
+  html { height: 100%; background-color: var(--surface-base); }
+
+  body {
+    /* Fill the tile — see the WebView-quirk note above; %/vh height collapse here. */
+    position: fixed;
+    inset: 0;
+    font-family: var(--font-family);
+    /* Atmospheric two-stop radial: a very faint accent bloom in the top-right corner
+       that fades to the plain base. The accent is at ~6% opacity via the gradient stop
+       so it's a texture, not a statement. Flips cleanly with light/dark because both
+       --surface-base and --accent come from the theme. */
+    /* background-COLOR (the theme surface) is set separately from the accent bloom
+       background-IMAGE, so that on an older WebView where the color-mix() gradient
+       stop is invalid, only the bloom is lost — the solid theme surface still paints.
+       (A single `background:` shorthand would drop the whole declaration, surface and
+       all, if any layer were invalid.) */
+    background-color: var(--surface-base);
+    background-image:
+      radial-gradient(
+        ellipse 80% 70% at 90% 10%,
+        color-mix(in srgb, var(--accent) 6%, transparent) 0%,
+        transparent 100%
+      );
+    color: var(--text-primary);
+    display: flex;
+    flex-direction: column;
+    /* space-between fills the tile: header pinned top, footer pinned bottom, the
+       temperature + stats grow to fill the middle — no big dead margins. */
+    justify-content: space-between;
+    gap: clamp(6px, 2.4vmin, 14px);
+    padding: clamp(10px, 4.5vmin, 22px);
+    overflow: hidden;
+  }
+
+  /* color-mix() is well-supported on modern Android WebViews (Chromium 111+, shipped
+     on Android 12+). The tablet running LifeStuff is on a recent OS, so this is safe.
+     No fallback needed for the accent-bloom gradient — if color-mix fails the gradient
+     is simply transparent, and the base colour shows through unchanged. */
+
+  /* ---- Header ----------------------------------------------------------------- */
+  .header {
+    font-size: clamp(9px, 2.8vmin, 12px);
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    font-weight: 600;
+    /* A gentle teal tint over the READABLE secondary text colour. NOT tertiary —
+       tertiary (#5E5C59 in dark) is too faint against the near-black surface. The
+       plain --text-secondary is the fallback if a WebView lacks color-mix(). */
+    color: var(--text-secondary);
+    color: color-mix(in srgb, var(--accent) 22%, var(--text-secondary));
+  }
+
+  /* ---- Content layout -------------------------------------------------------- */
+  /* #content holds the temperature + stats. It stacks by default, but on a wide,
+     short tile (e.g. a 2-wide × 1-tall medium tile) it flips to a row so the big
+     number and the stat grid sit side by side instead of clipping. */
+  #content {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: clamp(6px, 2.4vmin, 14px);
+    min-height: 0;
+    flex: 1 1 auto;   /* grow to fill the middle region between header and footer */
+  }
+
+  /* ---- Hero temperature ------------------------------------------------------ */
+  .temp-row { display: flex; align-items: baseline; gap: clamp(3px, 1.4vmin, 8px); }
+
+  .temp-value {
+    /* The primary reading — legible across a room. Sized in JS via --temp-size
+       (see fitChips), because viewport units (vmin/vw/vh) resolve unreliably in
+       this WebView; the fallback covers the pre-JS first paint. */
+    font-size: var(--temp-size, 48px);
+    /* Weight 200 gives the numeral maximum elegance at large sizes on a wall —
+       the thin strokes read clearly at distance while feeling refined rather than
+       heavy. The existing 300 was fine; 200 pushes it into editorial territory. */
+    font-weight: 200;
+    letter-spacing: -0.04em;
+    line-height: 0.92;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* The degree sign and unit sit at secondary colour — slightly receded from the
+     numeral, keeping the number as the visual anchor. */
+  .temp-unit {
+    font-size: var(--temp-unit-size, 22px);
+    font-weight: 300;
+    color: var(--text-secondary);
+    letter-spacing: -0.01em;
+  }
+
+  /* ---- Stat chips ------------------------------------------------------------ */
+  /* auto-fit reflows the stats into more columns as the tile widens. */
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(clamp(64px, 26vmin, 116px), 1fr));
+    gap: clamp(6px, 1.8vmin, 10px);
+  }
+
+  .item {
+    background: var(--surface-overlay);
+    /* Two-layer shadow creates real depth: a close tight shadow (hard edge definition)
+       and a wider diffuse layer (ambient lift). Both use the text-primary colour at
+       very low alpha so they look correct in both light and dark themes. */
+    box-shadow:
+      0 1px 2px color-mix(in srgb, var(--text-primary) 6%, transparent),
+      0 3px 8px color-mix(in srgb, var(--text-primary) 5%, transparent);
+    /* A hairline top border in accent at ~18% gives each chip a premium "framed
+       card" quality — as if they're sitting under a light source. */
+    border-top: 1px solid color-mix(in srgb, var(--accent) 18%, transparent);
+    border-right: 1px solid var(--border-subtle);
+    border-bottom: 1px solid var(--border-subtle);
+    border-left: 1px solid var(--border-subtle);
+    border-radius: clamp(8px, 2.6vmin, 14px);
+    padding: clamp(7px, 2.4vmin, 13px) clamp(7px, 2.2vmin, 12px);
+    min-width: 0;
+  }
+
+  .label {
+    font-size: var(--label-size, 11px);
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+    font-weight: 600;
+    /* Secondary, not tertiary: the small uppercase chip titles must stay legible on
+       the raised surface — tertiary washes out (unreadable in dark). */
+    color: var(--text-secondary);
+    margin-bottom: clamp(2px, 0.8vmin, 4px);
+  }
+
+  /* value = a prominent number + a smaller unit. Baseline-aligned; wraps (the unit
+     drops to a second line) rather than truncating, so wind direction is never cut. */
+  .value {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    column-gap: 0.28em;
+    row-gap: 0;
+    min-width: 0;
+    line-height: 1;   /* compact — keeps the number/unit chip short so a 2×2 grid fits */
+  }
+  .value .num {
+    font-size: var(--value-size, 18px);
+    font-weight: 600;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.01em;
+    line-height: 1;
+  }
+  .value .unit {
+    font-size: calc(var(--value-size, 18px) * 0.6);
+    font-weight: 500;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  /* ---- Status (loading / empty / error) -------------------------------------- */
+  /* Give the status states real typographic treatment: centred, soft italic,
+     secondary colour for the neutral states, error colour only for actual errors. */
+  .status {
+    font-size: clamp(11px, 3.6vmin, 15px);
+    font-style: italic;
+    color: var(--text-secondary);
+    text-align: center;
+    padding: clamp(12px, 5vmin, 28px) 0;
+    line-height: 1.5;
+  }
+  .status.error {
+    color: var(--status-error);
+    font-style: normal;
+    font-weight: 500;
+  }
+
+  /* ---- Footer --------------------------------------------------------------- */
+  /* "Last updated" — lifted to the readable secondary colour (not tertiary):
+     recency is information you want to read at a glance, at every tile size. */
+  .footer {
+    font-size: clamp(10px, 2.8vmin, 13px);
+    font-weight: 500;
+    color: var(--text-secondary);
+    text-align: right;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: clamp(4px, 1.2vmin, 6px);
+    letter-spacing: 0.01em;
+  }
+
+  /* Freshness dot: a tiny circle before the footer text. It breathes (subtle pulse)
+     when data is fresh; it turns warning amber when stale. Pure CSS, no extra DOM. */
+  .footer::before {
+    content: '';
+    display: inline-block;
+    width: clamp(5px, 1.6vmin, 7px);
+    height: clamp(5px, 1.6vmin, 7px);
+    border-radius: 50%;
+    background: var(--accent);
+    flex-shrink: 0;
+  }
+  .footer.stale {
+    color: var(--status-warning);
+  }
+  .footer.stale::before {
+    background: var(--status-warning);
+  }
+
+  /* ---- Dark mode specifics -------------------------------------------------- */
+  /* In dark mode the overlay surface sits almost on top of the near-black base,
+     so lift the stat cards to the (lighter) raised surface for real separation.
+     The shadow layers need slightly more punch in dark to read. */
+  [data-mode="dark"] .item {
+    background: var(--surface-raised);
+    box-shadow:
+      0 1px 3px color-mix(in srgb, var(--text-primary) 20%, transparent),
+      0 4px 12px color-mix(in srgb, var(--text-primary) 15%, transparent);
+  }
+
+  /* ---- Entrance animation --------------------------------------------------- */
+  /* Only runs under no-preference — reduced-motion skips entirely (no keyframe,
+     no translate, no delay — the widget just appears at final state). */
+  @keyframes fadeUp {
+    from { opacity: 0; transform: translateY(10px); }
+    to   { opacity: 1; transform: translateY(0); }
+  }
+
+  /* Freshness dot: a calm pulse every 3 seconds when data is current.
+     scale only (transform) — 60fps safe. */
+  @keyframes freshPulse {
+    0%, 100% { transform: scale(1); opacity: 1; }
+    50%       { transform: scale(1.3); opacity: 0.7; }
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    /* Entrance plays ONCE on load. Target the PERSISTENT containers (.header,
+       #content, #footer) — never the .temp-row/.grid nodes, which render() rebuilds
+       on every refresh (animating those would replay the whole entrance every 5-minute
+       data tick). The containers exist from initial HTML and are never recreated, so a
+       refresh that only swaps #content's children / footer text does not re-trigger it. */
+    .header {
+      animation: fadeUp 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+      animation-delay: 40ms;
+    }
+    /* Temperature + stats settle 80ms behind the header */
+    #content {
+      animation: fadeUp 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+      animation-delay: 120ms;
+    }
+    /* Footer settles last */
+    .footer {
+      animation: fadeUp 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+      animation-delay: 200ms;
+    }
+    /* Dot pulses at 3s interval, paused when stale (amber dot stays still — a
+       still dot conveys "not fresh" better than one that keeps bouncing) */
+    .footer:not(.stale)::before {
+      animation: freshPulse 3s ease-in-out 1.5s infinite;
+    }
+  }
+
+  /* ---- Size adaptation (viewport == tile) ----------------------------------
+     The grid reflows its COLUMNS by width (auto-fit above). How MANY stats show is
+     decided in JS (fitChips) by measuring the room left for the grid, so stats fill
+     in progressively — Rain, then Humidity, Wind, Pressure — as the tile grows. No
+     size hides the temperature or the "last updated" footer; the smallest tiles just
+     show fewer stats. */
+
+  /* WIDE tile → put the big temperature BESIDE a 2-column stat grid, so a landscape
+     tile uses its width and the number can grow tall. The mode is set in JS
+     (body[data-layout="wide"], from the reliable window aspect — @media is unreliable
+     here). Tall/square tiles keep the stacked column layout above. */
+  body[data-layout="wide"] #content {
+    flex-direction: row;
+    align-items: center;
+    gap: clamp(12px, 4vmin, 30px);
+  }
+  body[data-layout="wide"] .temp-row { flex: 0 0 auto; }
+  body[data-layout="wide"] .grid {
+    flex: 1 1 auto;
+    /* grid-template-columns is overridden by fitChips via an inline style (JS is the
+       source of truth for the column count); this 2-col rule is just the no-JS fallback. */
+    grid-template-columns: 1fr 1fr;
+    align-content: center;
+  }
+
+  /* Tiny tile → hide ONLY the "Backyard" header (temperature + footer + whatever
+     stats fit keep the room). This is done in JS (fitChips) from window.innerWidth/
+     innerHeight, NOT a CSS @media query — @media (max-height:…) is unreliable in this
+     WebView (see the quirk note at the top). The footer is never hidden. */
+</style>
+</head>
+<body>
+
+<div class="header">Weather</div>
+<div id="content"><p class="status">Loading…</p></div>
+<div id="footer" class="footer"></div>
+
+<script>
+(function () {
+  // The LifeStuff global is injected by the host when the page finishes loading.
+  // If it isn't ready yet at parse time, defer to the load event.
+  function boot() {
+    if (typeof LifeStuff === 'undefined' || !LifeStuff.theme) {
+      window.addEventListener('load', boot, { once: true });
+      return;
+    }
+    init();
+  }
+
+  function init() {
+    // --- Theme (light/dark + brand/accent, kept live) ---
+    // Every colour is a CSS custom property sourced from LifeStuff.theme, so a
+    // light/dark toggle OR a brand/accent change flows through by re-seeding these.
+    // The host fires a 'theme' event (and patches window.LifeStuff.theme) whenever the
+    // wall theme changes in settings, so we just re-apply on that — plus on 'visible'
+    // to catch anything missed while off screen. syncThemeIfChanged re-applies only
+    // when the theme actually differs, so both hooks are idempotent and cheap.
+    var lastThemeJson = '';
+    function applyTheme() {
+      var t = (typeof LifeStuff !== 'undefined' && LifeStuff.theme) || {};
+      var s = t.surfaces || {}, tx = t.text || {}, b = t.borders || {},
+          st = t.status || {}, ac = t.accents || {};
+      var r = document.documentElement;
+      r.style.setProperty('--font-family', t.fontFamily || 'Inter');
+      r.style.setProperty('--surface-base',    s.base    || '#F7F5F2');
+      r.style.setProperty('--surface-raised',  s.raised  || '#FFFFFF');
+      r.style.setProperty('--surface-overlay', s.overlay || '#F0EDE9');
+      r.style.setProperty('--border-subtle',   b.subtle   || '#E8E4DE');
+      r.style.setProperty('--text-primary',    tx.primary   || '#0F0E0C');
+      r.style.setProperty('--text-secondary',  tx.secondary || '#6B6760');
+      r.style.setProperty('--text-tertiary',   tx.tertiary  || '#9E9993');
+      r.style.setProperty('--status-error',   st.error   || '#C13535');
+      r.style.setProperty('--status-warning', st.warning || '#C98A2B');
+      // --accent is wired to teal so it flips automatically between light and dark.
+      // teal is weather-appropriate (sky/water), distinct from the warm surface palette,
+      // and reads well at the low opacities used here (gradient bloom, chip top-border,
+      // freshness dot). Falls back to a neutral teal if the theme has no accents yet.
+      r.style.setProperty('--accent', ac.teal || '#2C9B8F');
+      r.setAttribute('data-mode', t.mode === 'dark' ? 'dark' : 'light');
+    }
+    function syncThemeIfChanged() {
+      var current;
+      try { current = JSON.stringify(LifeStuff.theme || {}); } catch (e) { current = ''; }
+      if (current !== lastThemeJson) { lastThemeJson = current; applyTheme(); }
+    }
+    syncThemeIfChanged();
+    LifeStuff.events.on('theme', syncThemeIfChanged);
+    LifeStuff.events.on('visible', syncThemeIfChanged);
+
+    var content = document.getElementById('content');
+    var footer  = document.getElementById('footer');
+
+    // Last successfully-rendered reading, kept so a tile RESIZE can re-lay-out the
+    // stats (show more/fewer chips) without re-fetching from the station.
+    var lastData = null, lastToday = null, lastFromCache = false;
+
+    var ip       = '';
+    var port     = 8080;
+    var token    = '';
+    var unitTemp = 'C';
+
+    // Re-read settings on every load() (see the call at the top of load()). The host
+    // injects resolved settings — including schema defaults — ASYNCHRONOUSLY after this
+    // page boots, then fires the 'refresh' event. Capturing settings only here at init
+    // would pin the stale/empty bootstrap values, so load() would never see the station
+    // IP and the widget would sit blank until the WebView was recreated — the "set the
+    // IP in settings every time" bug.
+    function readSettings() {
+      var s = LifeStuff.settings.get() || {};
+      ip       = s.station_ip    || '';
+      port     = s.station_port  || 8080;
+      token    = s.station_token || '';
+      unitTemp = s.unit_temp     || 'C';
+    }
+
+    var CACHE_KEY = 'last_weather';
+    var TODAY_KEY = 'last_today';
+    var STALE_MS  = 15 * 60 * 1000; // older than 3 refresh intervals → flag as stale
+
+    function fmtTemp(celsius) {
+      if (celsius === null || celsius === undefined || isNaN(celsius)) return '--';
+      var v = unitTemp === 'F' ? (celsius * 9 / 5 + 32) : celsius;
+      return v.toFixed(1);
+    }
+
+    function num(v) {
+      return (v === null || v === undefined || isNaN(v)) ? '--' : v;
+    }
+
+    function ageText(observedAt) {
+      var ts = Date.parse(observedAt);
+      if (isNaN(ts)) return { text: '', stale: false };
+      var ageMs = Date.now() - ts;
+      var when  = new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      return { text: 'Updated ' + when, stale: ageMs > STALE_MS };
+    }
+
+    // All UI text is set via textContent (never innerHTML), so values that
+    // originate from the network — a station could be spoofed/MITM'd on the
+    // LAN — can never inject markup or script into the widget WebView.
+    function el(tag, cls, text) {
+      var node = document.createElement(tag);
+      if (cls) node.className = cls;
+      if (text !== undefined && text !== null) node.textContent = String(text);
+      return node;
+    }
+
+    // A stat chip: a label, a prominent NUMBER, and a smaller UNIT that can wrap to a
+    // second line instead of truncating — so e.g. the wind's direction ("km/h W") is
+    // never cut off. Unit is omitted for a missing ("--") reading.
+    function cell(label, number, unit) {
+      var item = el('div', 'item');
+      item.appendChild(el('div', 'label', label));
+      var v = el('div', 'value');
+      v.appendChild(el('span', 'num', number));
+      if (unit) v.appendChild(el('span', 'unit', unit));
+      item.appendChild(v);
+      return item;
+    }
+
+    // Choose the layout mode and append stat chips (in priority order) while they
+    // still fit — so a small tile shows a couple and a large one shows all four, and
+    // no tile needs to be large to read more than one value. Space is MEASURED, not
+    // guessed with breakpoints.
+    function fitChips(tempRow, grid, chips) {
+      var header = document.querySelector('.header');
+      // Hide the "Backyard" header only on a genuinely tiny tile — driven by the
+      // RELIABLE window dims (the CSS @media height is broken in this WebView).
+      if (header) header.style.display = (window.innerWidth <= 128 || window.innerHeight <= 118) ? 'none' : '';
+
+      // Layout mode from the reliable window aspect (see the wide-layout CSS). Set it
+      // BEFORE measuring so #content's flex direction is current: WIDE puts the temp
+      // BESIDE the grid, TALL stacks the grid BELOW the temp.
+      var wide = (window.innerWidth / window.innerHeight) >= 1.35;
+      document.body.dataset.layout = wide ? 'wide' : 'tall';
+
+      // Reading-critical font sizes are computed from the RELIABLE window dims —
+      // viewport units (vmin/vw/vh) resolve unreliably in this WebView, so they can't
+      // size text predictably. The temperature is the primary glance-from-across-the-
+      // room reading, so it's sized to fill: larger in WIDE (it sits beside the stats
+      // and can use the height), a bit smaller in TALL (it sits above them). Values
+      // and labels scale with the smaller edge. Set before the reflow below so the
+      // grid budget reflects the real temperature height.
+      var W = window.innerWidth, H = window.innerHeight, minDim = Math.min(W, H);
+      var r = document.documentElement;
+      var tempPx = wide
+        ? Math.max(44, Math.min(H * 0.46, W * 0.28, 168))
+        : Math.max(38, Math.min(H * 0.30, minDim * 0.52, 132));
+      r.style.setProperty('--temp-size', tempPx.toFixed(1) + 'px');
+      r.style.setProperty('--temp-unit-size', (tempPx * 0.42).toFixed(1) + 'px');
+      r.style.setProperty('--value-size', Math.max(15, Math.min(minDim * 0.12, 28)).toFixed(1) + 'px');
+      r.style.setProperty('--label-size', Math.max(9, Math.min(minDim * 0.06, 13)).toFixed(1) + 'px');
+
+      content.offsetHeight; // force reflow after the data-layout + font-size changes
+
+      // #content grows to fill the middle (flex:1), so content.clientHeight is a
+      // definite measure of the room the temp+grid share. WIDE: the grid sits beside
+      // the temp and gets ~the full content height; TALL: it sits below, so subtract
+      // the temperature and the inter-row gap. The −2 is a rounding-safety margin
+      // (integer measures vs fractional gaps) so the last row is never clipped.
+      var contentGap = parseFloat(getComputedStyle(content).rowGap) || 0;
+      var availGrid = wide
+        ? content.clientHeight - 2
+        : content.clientHeight - tempRow.offsetHeight - contentGap - 2;
+
+      // Compute how many rows×cols fit. (Probing grid.scrollHeight per-append mis-measured
+      // under the grid's align-content and dropped chips that fit.) Columns are set
+      // EXPLICITLY in JS: the CSS auto-fit min uses vmin, which is unreliable here, so
+      // deriving cols from a guessed width could DISAGREE with the real layout and
+      // over-append → clip. WIDE forces 2; TALL derives cols from the measured grid width
+      // against a fixed min-column, then sets the template so JS and the layout AGREE.
+      // Append ALL chips first, at the final column width, so chipH is the TALLEST chip's
+      // real height (wind's unit wraps to a 2nd line — must not be under-measured).
+      grid.replaceChildren();
+      for (var i = 0; i < chips.length; i++) grid.appendChild(chips[i]);
+      var gs = getComputedStyle(grid);
+      var rowGap = parseFloat(gs.rowGap) || 0, colGap = parseFloat(gs.columnGap) || 0;
+      var MIN_COL = 76; // px — a readable chip minimum (fixed, not vmin)
+      var cols = wide ? 2 : Math.max(1, Math.floor((grid.clientWidth + colGap) / (MIN_COL + colGap)));
+      grid.style.gridTemplateColumns = 'repeat(' + cols + ', 1fr)';
+      grid.offsetHeight; // reflow so wrap + row heights settle at the real column width
+      var chipH = 0;
+      for (var i = 0; i < chips.length; i++) chipH = Math.max(chipH, chips[i].offsetHeight);
+      var rows = chipH > 0 ? Math.floor((availGrid + rowGap) / (chipH + rowGap)) : 0;
+      var n = Math.min(chips.length, Math.max(0, cols * rows));
+      for (var i = chips.length - 1; i >= n; i--) grid.removeChild(chips[i]);
+    }
+
+    function render(data, today, fromCache) {
+      lastData = data; lastToday = today; lastFromCache = fromCache;
+
+      var temp    = data.temperature && data.temperature.ambient;
+      var wind    = data.wind || {};
+      var windDir = wind.direction_cardinal ||
+        (wind.direction_deg !== null && wind.direction_deg !== undefined ? wind.direction_deg + '°' : '');
+
+      // "Rain today" is a daily SUM from /weather/today — the latest reading's
+      // rainfall is only a 5-min increment, so we never label that as the total.
+      var rainLabel, rainNum;
+      if (today && today.rainfall_total !== null && today.rainfall_total !== undefined) {
+        rainLabel = 'Rain today'; rainNum = num(today.rainfall_total);
+      } else {
+        rainLabel = 'Rain (latest)'; rainNum = num(data.rainfall);
+      }
+      var hum = num(data.humidity), windSpd = num(wind.speed), pres = num(data.pressure);
+      var MISSING = '--';
+
+      var tempRow = el('div', 'temp-row');
+      tempRow.appendChild(el('span', 'temp-value', fmtTemp(temp)));
+      tempRow.appendChild(el('span', 'temp-unit', '°' + unitTemp));
+
+      var grid = el('div', 'grid');
+      // Priority order: Rain, Humidity, Wind, Pressure — filled in as space allows.
+      // Each chip is a number + a (wrapping, never-truncated) unit; unit dropped when
+      // the reading is missing.
+      var chips = [
+        cell(rainLabel,  rainNum, rainNum === MISSING ? '' : 'mm'),
+        cell('Humidity', hum,     hum     === MISSING ? '' : '%'),
+        cell('Wind',     windSpd, windSpd === MISSING ? '' : ('km/h' + (windDir ? ' ' + windDir : ''))),
+        cell('Pressure', pres,    pres    === MISSING ? '' : 'hPa'),
+      ];
+
+      // Grid must be in the DOM (with tempRow) before measuring, then fill it.
+      content.replaceChildren(tempRow, grid);
+      fitChips(tempRow, grid, chips);
+
+      var age = ageText(data.observed_at);
+      footer.textContent = (fromCache ? 'Offline · ' : '') + age.text;
+      footer.className   = 'footer' + (age.stale || fromCache ? ' stale' : '');
+    }
+
+    // Re-lay-out (recompute how many stats fit) when the tile is resized — no refetch.
+    // Coalesced to one pass per frame so a drag-resize doesn't rebuild per event.
+    var relayoutPending = false;
+    function relayout() {
+      if (relayoutPending || !lastData) return;
+      relayoutPending = true;
+      requestAnimationFrame(function () {
+        relayoutPending = false;
+        if (lastData) render(lastData, lastToday, lastFromCache);
+      });
+    }
+
+    function showStatus(message, isError) {
+      content.replaceChildren(el('p', 'status' + (isError ? ' error' : ''), message));
+      footer.textContent = '';
+      footer.className   = 'footer';
+    }
+
+    function renderFromCacheOrError(message) {
+      var cached = LifeStuff.storage.get(CACHE_KEY);
+      if (cached) {
+        try {
+          var today = LifeStuff.storage.get(TODAY_KEY);
+          render(JSON.parse(cached), today ? JSON.parse(today) : null, true);
+          return;
+        } catch (e) { /* fall through to error */ }
+      }
+      showStatus(message, true);
+    }
+
+    function authOpts() {
+      return token ? { headers: { 'X-Station-Token': token } } : undefined;
+    }
+
+    // Daily aggregate is best-effort: a failure here must not blank the widget,
+    // so it returns the cached/none value rather than throwing.
+    async function fetchToday() {
+      try {
+        var res = await LifeStuff.fetch('http://' + ip + ':' + port + '/weather/today', authOpts());
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        var today = await res.json();
+        LifeStuff.storage.set(TODAY_KEY, JSON.stringify(today));
+        return today;
+      } catch (e) {
+        var cached = LifeStuff.storage.get(TODAY_KEY);
+        return cached ? JSON.parse(cached) : null;
+      }
+    }
+
+    async function load() {
+      readSettings();
+      if (!ip) {
+        showStatus('Set your weather station IP in settings.', false);
+        return;
+      }
+      var url = 'http://' + ip + ':' + port + '/weather.json';
+      try {
+        var res = await LifeStuff.fetch(url, authOpts());
+        if (!res.ok) {
+          // 503 = API up but no data; fall back to a cached reading if we have one.
+          renderFromCacheOrError('Station reachable but no data (HTTP ' + res.status + ').');
+          return;
+        }
+        var data = await res.json();
+        LifeStuff.storage.set(CACHE_KEY, JSON.stringify(data));
+        var today = await fetchToday();
+        render(data, today, false);
+      } catch (e) {
+        renderFromCacheOrError('Can’t reach station at ' + ip + ':' + port + '.');
+      }
+    }
+
+    LifeStuff.events.on('refresh', load);
+    // Re-fit the stats to the tile whenever it resizes — via the host 'resize' event
+    // and the WebView's own viewport resize (either alone is enough; both are cheap
+    // and coalesced by relayout).
+    LifeStuff.events.on('resize', relayout);
+    window.addEventListener('resize', relayout);
+    load();
+  }
+
+  boot();
+})();
+</script>
+</body>
+</html>

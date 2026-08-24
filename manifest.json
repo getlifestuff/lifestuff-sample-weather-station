@@ -1,0 +1,15 @@
+{
+  "id": "io.lifestuff.samples.weather-station",
+  "name": "Weather Station",
+  "version": "1.0.0",
+  "entry": "index.html",
+  "sizes": ["small", "medium", "large"],
+  "permissions": [
+    "network:192.168.0.0/16",
+    "network:10.0.0.0/8",
+    "network:172.16.0.0/12",
+    "storage:512KB"
+  ],
+  "refresh_interval_seconds": 300,
+  "settings_schema": "settings.schema.json"
+}
